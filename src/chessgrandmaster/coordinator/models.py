@@ -62,6 +62,10 @@ class JobRecord:
     bundle_path: Path | None = None
     registered_at: str = ""
     updated_at: str = ""
+    # A RETRY_PENDING job is not leased before this UTC time (retry backoff).
+    next_eligible_at: str | None = None
+    # Why the job is FAILED, e.g. quarantined after too many failed attempts.
+    failure_reason: str | None = None
 
     @property
     def status(self) -> JobState:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -237,8 +238,12 @@ def test_expired_lease_becomes_stale_and_retry_pending(tmp_path: Path):
 
     assert recovered == 1
     assert coordinator.get_job("job-a").state is JobState.RETRY_PENDING
+    assert coordinator.get_job("job-a").next_eligible_at is not None
     assert coordinator.get_attempts("job-a")[0].state is JobState.STALE
 
+    # An expired lease counts as a failed attempt and waits out the backoff.
+    assert coordinator.lease_next("worker-2", "deepnote") is None
+    coordinator.retry_job("job-a")
     retry = coordinator.lease_next("worker-2", "deepnote")
     assert retry is not None
     assert retry.attempt_number == 2
@@ -425,3 +430,184 @@ def test_accepted_result_archive_does_not_write_canonical_registry(tmp_path: Pat
     with sqlite3.connect(canonical) as connection:
         assert connection.execute("SELECT value FROM marker").fetchone() == ("unchanged",)
     assert not coordinator.canonical_registry_path
+
+
+
+class _Clock:
+    def __init__(self):
+        self.now = datetime(2026, 12, 16, tzinfo=timezone.utc)
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, **kwargs):
+        self.now += timedelta(**kwargs)
+
+
+def make_clocked_coordinator(tmp_path: Path, **kwargs) -> tuple[Coordinator, _Clock]:
+    clock = _Clock()
+    coordinator = Coordinator(
+        tmp_path / "coordinator.sqlite",
+        archive_root=tmp_path / "archive",
+        default_lease_seconds=300,
+        clock=clock,
+        **kwargs,
+    )
+    return coordinator, clock
+
+
+def _fail_once(coordinator: Coordinator, job_id: str = "job-a", **kwargs):
+    lease = coordinator.lease_next("worker", "kaggle")
+    assert lease is not None and lease.job_id == job_id
+    coordinator.fail_attempt(job_id, "kernel timed out", retry=True, **kwargs)
+    return lease
+
+
+def test_failed_retry_waits_exponential_backoff(tmp_path: Path):
+    coordinator, clock = make_clocked_coordinator(
+        tmp_path, retry_backoff_seconds=600, retry_backoff_max_seconds=3600
+    )
+    make_job_bundle(tmp_path / "job")
+    coordinator.register_job(tmp_path / "job")
+
+    _fail_once(coordinator)
+    assert coordinator.get_job("job-a").state is JobState.RETRY_PENDING
+    clock.advance(seconds=599)
+    assert coordinator.lease_next("worker", "kaggle") is None
+    clock.advance(seconds=1)
+    _fail_once(coordinator)
+
+    # Second counted failure waits 3x the base delay.
+    clock.advance(seconds=1799)
+    assert coordinator.lease_next("worker", "kaggle") is None
+    clock.advance(seconds=1)
+    _fail_once(coordinator)
+
+    # Third failure would wait 5400 s but is capped at the maximum.
+    clock.advance(seconds=3600)
+    assert coordinator.lease_next("worker", "kaggle") is not None
+
+
+def test_job_in_backoff_does_not_starve_other_jobs(tmp_path: Path):
+    coordinator, clock = make_clocked_coordinator(tmp_path)
+    make_job_bundle(tmp_path / "old", "job-old")
+    coordinator.register_job(tmp_path / "old", priority=500)
+    clock.advance(seconds=1)
+    make_job_bundle(tmp_path / "new", "job-new")
+    coordinator.register_job(tmp_path / "new", priority=500)
+
+    _fail_once(coordinator, "job-old")
+    lease = coordinator.lease_next("worker", "kaggle")
+
+    assert lease is not None and lease.job_id == "job-new"
+
+
+def test_attempt_cap_quarantines_job_with_reason(tmp_path: Path):
+    coordinator, clock = make_clocked_coordinator(tmp_path, max_attempts=3)
+    make_job_bundle(tmp_path / "job")
+    coordinator.register_job(tmp_path / "job")
+
+    for _ in range(3):
+        _fail_once(coordinator)
+        clock.advance(hours=7)
+
+    job = coordinator.get_job("job-a")
+    assert job.state is JobState.FAILED
+    assert job.failure_reason.startswith("quarantined after 3 failed attempts")
+    assert "kernel timed out" in job.failure_reason
+    assert coordinator.lease_next("worker", "kaggle") is None
+
+
+def test_deferred_failure_does_not_count_toward_cap(tmp_path: Path):
+    coordinator, clock = make_clocked_coordinator(tmp_path, max_attempts=1)
+    make_job_bundle(tmp_path / "job")
+    coordinator.register_job(tmp_path / "job")
+
+    _fail_once(coordinator, count_attempt=False, delay_seconds=120)
+    job = coordinator.get_job("job-a")
+    assert job.state is JobState.RETRY_PENDING
+    assert coordinator.lease_next("worker", "kaggle") is None
+    clock.advance(seconds=120)
+    _fail_once(coordinator)
+
+    assert coordinator.get_job("job-a").state is JobState.FAILED
+
+
+def test_exhausted_legacy_job_is_quarantined_before_lease(tmp_path: Path):
+    coordinator, _ = make_clocked_coordinator(tmp_path, max_attempts=2)
+    make_job_bundle(tmp_path / "bad", "job-bad")
+    coordinator.register_job(tmp_path / "bad", priority=500)
+    make_job_bundle(tmp_path / "good", "job-good")
+    coordinator.register_job(tmp_path / "good", priority=100)
+    # Simulate a pre-cap database: two failures and no backoff recorded.
+    with sqlite3.connect(tmp_path / "coordinator.sqlite") as connection:
+        for number in (1, 2):
+            connection.execute(
+                """
+                INSERT INTO attempts (job_id, attempt_number, provider, worker, state,
+                    lease_token, created_at)
+                VALUES ('job-bad', ?, 'kaggle', 'w', 'FAILED', ?, 'x')
+                """,
+                (number, f"token-{number}"),
+            )
+        connection.execute("UPDATE jobs SET state = 'RETRY_PENDING' WHERE job_id = 'job-bad'")
+
+    lease = coordinator.lease_next("worker", "kaggle")
+
+    assert lease is not None and lease.job_id == "job-good"
+    bad = coordinator.get_job("job-bad")
+    assert bad.state is JobState.FAILED
+    assert bad.failure_reason == "quarantined after 2 failed attempts (max_attempts=2)"
+
+
+def test_manual_retry_resets_attempt_budget(tmp_path: Path):
+    coordinator, clock = make_clocked_coordinator(tmp_path, max_attempts=1)
+    make_job_bundle(tmp_path / "job")
+    coordinator.register_job(tmp_path / "job")
+    _fail_once(coordinator)
+    assert coordinator.get_job("job-a").state is JobState.FAILED
+
+    job = coordinator.retry_job("job-a")
+
+    assert job.state is JobState.RETRY_PENDING
+    assert job.next_eligible_at is None and job.failure_reason is None
+    lease = coordinator.lease_next("worker", "kaggle")
+    assert lease is not None and lease.attempt_number == 2
+
+
+def test_legacy_coordinator_schema_is_migrated_in_place(tmp_path: Path):
+    db_path = tmp_path / "coordinator.sqlite"
+    with sqlite3.connect(db_path) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE jobs (
+                job_id TEXT PRIMARY KEY, job_json TEXT NOT NULL,
+                manifest_json TEXT NOT NULL, input_sha256 TEXT NOT NULL,
+                config_hash TEXT NOT NULL, identity_json TEXT NOT NULL,
+                bundle_path TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL, registered_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE attempts (
+                attempt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL REFERENCES jobs(job_id),
+                attempt_number INTEGER NOT NULL, provider TEXT NOT NULL,
+                worker TEXT NOT NULL, state TEXT NOT NULL,
+                lease_token TEXT NOT NULL UNIQUE, leased_at TEXT,
+                lease_expires_at TEXT, exported_at TEXT, started_at TEXT,
+                result_received_at TEXT, verified_at TEXT, completed_at TEXT,
+                finished_at TEXT, export_path TEXT, result_path TEXT,
+                archive_path TEXT, failure_reason TEXT, created_at TEXT NOT NULL,
+                UNIQUE(job_id, attempt_number)
+            );
+            """
+        )
+
+    Coordinator(db_path, archive_root=tmp_path / "archive")
+
+    with sqlite3.connect(db_path) as connection:
+        jobs = {row[1] for row in connection.execute("PRAGMA table_info(jobs)")}
+        attempts = {row[1] for row in connection.execute("PRAGMA table_info(attempts)")}
+    assert {"next_eligible_at", "failure_reason"} <= jobs
+    assert "counts_toward_cap" in attempts
+

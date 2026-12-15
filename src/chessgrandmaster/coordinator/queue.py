@@ -53,7 +53,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     priority INTEGER NOT NULL DEFAULT 0,
     state TEXT NOT NULL,
     registered_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    next_eligible_at TEXT,
+    failure_reason TEXT
 );
 CREATE TABLE IF NOT EXISTS attempts (
     attempt_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -76,11 +78,36 @@ CREATE TABLE IF NOT EXISTS attempts (
     archive_path TEXT,
     failure_reason TEXT,
     created_at TEXT NOT NULL,
+    counts_toward_cap INTEGER NOT NULL DEFAULT 1,
     UNIQUE(job_id, attempt_number)
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_dispatch ON jobs(state, priority DESC, job_id);
 CREATE INDEX IF NOT EXISTS idx_attempts_job ON attempts(job_id, attempt_number DESC);
 CREATE INDEX IF NOT EXISTS idx_attempts_provider_state ON attempts(provider, state);
+"""
+
+# Columns added after the first deployed schema; _initialize adds them to an
+# existing coordinator.sqlite in place.
+_MIGRATED_COLUMNS = {
+    "jobs": {
+        "next_eligible_at": "TEXT",
+        "failure_reason": "TEXT",
+    },
+    "attempts": {
+        "counts_toward_cap": "INTEGER NOT NULL DEFAULT 1",
+    },
+}
+
+DEFAULT_MAX_ATTEMPTS = 5
+DEFAULT_RETRY_BACKOFF_SECONDS = 600.0
+DEFAULT_RETRY_BACKOFF_MAX_SECONDS = 6 * 3600.0
+DEFAULT_DEFER_SECONDS = 900.0
+
+# Failed and expired attempts count toward the cap unless the caller marked
+# the failure as a provider-side deferral (for example HTTP 429).
+_COUNTED_FAILURES_SQL = """
+    SELECT COUNT(*) FROM attempts
+    WHERE job_id = ? AND state IN ('FAILED', 'STALE') AND counts_toward_cap = 1
 """
 
 
@@ -148,7 +175,14 @@ class Coordinator:
         *,
         default_lease_seconds: int | float = 3600,
         clock: Callable[[], datetime] | None = None,
+        max_attempts: int | None = DEFAULT_MAX_ATTEMPTS,
+        retry_backoff_seconds: int | float = DEFAULT_RETRY_BACKOFF_SECONDS,
+        retry_backoff_max_seconds: int | float = DEFAULT_RETRY_BACKOFF_MAX_SECONDS,
     ) -> None:
+        if max_attempts is not None and max_attempts <= 0:
+            raise ValueError("max_attempts must be positive or None")
+        if retry_backoff_seconds < 0 or retry_backoff_max_seconds < 0:
+            raise ValueError("retry backoff must not be negative")
         self.db_path = Path(db_path).resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.archive_root = (
@@ -161,6 +195,12 @@ class Coordinator:
         self.accepted_root = self.archive_root / "accepted"
         self.rejected_root = self.archive_root / "rejected"
         self.default_lease_seconds = default_lease_seconds
+        # A job whose counted failed attempts reach max_attempts is FAILED
+        # (quarantined) instead of retried; retries wait an exponential
+        # backoff so one bad job cannot hold every provider slot.
+        self.max_attempts = max_attempts
+        self.retry_backoff_seconds = float(retry_backoff_seconds)
+        self.retry_backoff_max_seconds = float(retry_backoff_max_seconds)
         self._clock = clock or _utc_now
         # Deliberately not configurable through a canonical registry object.
         self.canonical_registry_path: None = None
@@ -188,6 +228,16 @@ class Coordinator:
     def _initialize(self) -> None:
         with self._connection(write=True) as connection:
             connection.executescript(_SCHEMA)
+            for table, columns in _MIGRATED_COLUMNS.items():
+                existing = {
+                    row["name"]
+                    for row in connection.execute(f"PRAGMA table_info({table})")
+                }
+                for column, definition in columns.items():
+                    if column not in existing:
+                        connection.execute(
+                            f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
+                        )
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -223,6 +273,8 @@ class Coordinator:
             bundle_path=Path(row["bundle_path"]),
             registered_at=row["registered_at"],
             updated_at=row["updated_at"],
+            next_eligible_at=row["next_eligible_at"],
+            failure_reason=row["failure_reason"],
         )
 
     @staticmethod
@@ -343,6 +395,101 @@ class Coordinator:
     job_status = get_job
     attempt_status = get_attempt
 
+    def is_eligible(self, job: JobRecord, now: datetime | None = None) -> bool:
+        """Return whether lease_next may pick this job now (state and backoff)."""
+
+        if job.state not in (JobState.PENDING, JobState.RETRY_PENDING):
+            return False
+        if job.next_eligible_at is None:
+            return True
+        return job.next_eligible_at <= _as_iso(now or self._now())
+
+    def _backoff_seconds(self, failures: int) -> float:
+        """Exponential retry delay: base, 3x base, 9x base, ... up to the max."""
+
+        if failures <= 0:
+            return 0.0
+        delay = self.retry_backoff_seconds * (3 ** min(failures - 1, 16))
+        return min(delay, self.retry_backoff_max_seconds)
+
+    def _requeue_after_failure(
+        self,
+        connection: sqlite3.Connection,
+        job_key: str,
+        now_dt: datetime,
+        reason: str,
+        *,
+        delay_seconds: float | None = None,
+    ) -> JobState:
+        """Put a job back in the queue with backoff, or quarantine it at the cap.
+
+        The failed attempt must already be recorded.  delay_seconds overrides
+        the backoff for a failure that does not count toward the cap.
+        """
+
+        now = _as_iso(now_dt)
+        failures = int(connection.execute(_COUNTED_FAILURES_SQL, (job_key,)).fetchone()[0])
+        if (
+            delay_seconds is None
+            and self.max_attempts is not None
+            and failures >= self.max_attempts
+        ):
+            connection.execute(
+                """
+                UPDATE jobs SET state = ?, failure_reason = ?, next_eligible_at = NULL,
+                    updated_at = ?
+                WHERE job_id = ?
+                """,
+                (
+                    JobState.FAILED.value,
+                    (
+                        f"quarantined after {failures} failed attempts "
+                        f"(max_attempts={self.max_attempts}); last: {reason}"
+                    )[:4000],
+                    now,
+                    job_key,
+                ),
+            )
+            return JobState.FAILED
+        delay = self._backoff_seconds(failures) if delay_seconds is None else delay_seconds
+        connection.execute(
+            """
+            UPDATE jobs SET state = ?, next_eligible_at = ?, updated_at = ?
+            WHERE job_id = ?
+            """,
+            (
+                JobState.RETRY_PENDING.value,
+                _as_iso(now_dt + timedelta(seconds=float(delay))) if delay > 0 else None,
+                now,
+                job_key,
+            ),
+        )
+        return JobState.RETRY_PENDING
+
+    def _quarantine_exhausted_jobs(self, connection: sqlite3.Connection, now: str) -> int:
+        """Fail queued jobs that already used up their attempt budget."""
+
+        if self.max_attempts is None:
+            return 0
+        cursor = connection.execute(
+            """
+            UPDATE jobs SET state = ?, next_eligible_at = NULL, updated_at = ?,
+                failure_reason = 'quarantined after ' || (
+                    SELECT COUNT(*) FROM attempts a
+                    WHERE a.job_id = jobs.job_id AND a.state IN ('FAILED', 'STALE')
+                      AND a.counts_toward_cap = 1
+                ) || ' failed attempts (max_attempts=' || ? || ')'
+            WHERE state IN ('PENDING', 'RETRY_PENDING')
+              AND (
+                  SELECT COUNT(*) FROM attempts a
+                  WHERE a.job_id = jobs.job_id AND a.state IN ('FAILED', 'STALE')
+                    AND a.counts_toward_cap = 1
+              ) >= ?
+            """,
+            (JobState.FAILED.value, now, int(self.max_attempts), int(self.max_attempts)),
+        )
+        return cursor.rowcount
+
     @staticmethod
     def _provider_limits(provider: str | ProviderProfile) -> tuple[str, int | None]:
         try:
@@ -373,6 +520,7 @@ class Coordinator:
         expires = _as_iso(now_dt + timedelta(seconds=float(lease_duration)))
         worker_name = str(worker)
         with self._connection(write=True) as connection:
+            self._quarantine_exhausted_jobs(connection, now)
             if max_jobs is not None:
                 active = connection.execute(
                     """
@@ -383,8 +531,12 @@ class Coordinator:
                 ).fetchone()[0]
                 if active >= max_jobs:
                     return None
-            conditions = ["state IN ('PENDING', 'RETRY_PENDING')"]
-            parameters: list[object] = []
+            conditions = [
+                "state IN ('PENDING', 'RETRY_PENDING')",
+                # Jobs in retry backoff are skipped so they cannot starve others.
+                "(next_eligible_at IS NULL OR next_eligible_at <= ?)",
+            ]
+            parameters: list[object] = [now]
             if min_priority is not None:
                 conditions.append("priority >= ?")
                 parameters.append(int(min_priority))
@@ -660,11 +812,21 @@ class Coordinator:
         reason: str,
         *,
         retry: bool = False,
+        count_attempt: bool = True,
+        delay_seconds: float | None = None,
     ) -> AttemptRecord:
-        """Record a provider failure and optionally enqueue a retry."""
+        """Record a provider failure and optionally enqueue a retry.
+
+        A counted retry waits an exponential backoff, and the job is FAILED
+        (quarantined) once its counted failures reach max_attempts.  With
+        count_attempt=False (a provider deferral such as HTTP 429) the attempt
+        does not count toward the cap and the job waits delay_seconds
+        (default DEFAULT_DEFER_SECONDS) before it is eligible again.
+        """
 
         job_key = _job_id(job_id)
-        now = _as_iso(self._now())
+        now_dt = self._now()
+        now = _as_iso(now_dt)
         with self._connection(write=True) as connection:
             row = self._get_job_row(connection, job_key)
             attempt = self._get_current_attempt_row(connection, job_key)
@@ -680,11 +842,32 @@ class Coordinator:
                 """,
                 (AttemptState.FAILED.value, str(reason), now, attempt["attempt_id"]),
             )
-            new_state = JobState.RETRY_PENDING if retry else JobState.FAILED
-            connection.execute(
-                "UPDATE jobs SET state = ?, updated_at = ? WHERE job_id = ?",
-                (new_state.value, now, job_key),
-            )
+            if not count_attempt:
+                connection.execute(
+                    "UPDATE attempts SET counts_toward_cap = 0 WHERE attempt_id = ?",
+                    (attempt["attempt_id"],),
+                )
+            if retry:
+                self._requeue_after_failure(
+                    connection,
+                    job_key,
+                    now_dt,
+                    str(reason),
+                    delay_seconds=(
+                        None
+                        if count_attempt
+                        else (DEFAULT_DEFER_SECONDS if delay_seconds is None else delay_seconds)
+                    ),
+                )
+            else:
+                connection.execute(
+                    """
+                    UPDATE jobs SET state = ?, failure_reason = ?, next_eligible_at = NULL,
+                        updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (JobState.FAILED.value, str(reason)[:4000], now, job_key),
+                )
             updated = connection.execute(
                 "SELECT * FROM attempts WHERE attempt_id = ?", (attempt["attempt_id"],)
             ).fetchone()
@@ -692,7 +875,11 @@ class Coordinator:
             return self._attempt_record(updated)
 
     def retry_job(self, job_id: str | JobHandle | JobRecord) -> JobRecord:
-        """Put a failed/stale job back into the deterministic dispatch queue."""
+        """Put a failed/stale job back into the deterministic dispatch queue.
+
+        A manual retry is immediately eligible and gets a fresh attempt
+        budget: earlier failures stop counting toward max_attempts.
+        """
 
         job_key = _job_id(job_id)
         now = _as_iso(self._now())
@@ -709,7 +896,15 @@ class Coordinator:
             ):
                 raise InvalidTransitionError(f"cannot retry job in state {state.value}")
             connection.execute(
-                "UPDATE jobs SET state = ?, updated_at = ? WHERE job_id = ?",
+                "UPDATE attempts SET counts_toward_cap = 0 WHERE job_id = ?",
+                (job_key,),
+            )
+            connection.execute(
+                """
+                UPDATE jobs SET state = ?, next_eligible_at = NULL, failure_reason = NULL,
+                    updated_at = ?
+                WHERE job_id = ?
+                """,
                 (JobState.RETRY_PENDING.value, now, job_key),
             )
             return self._job_record(self._get_job_row(connection, job_key))
@@ -749,9 +944,8 @@ class Coordinator:
                 )
                 changed = connection.execute("SELECT changes()").fetchone()[0]
                 if changed:
-                    connection.execute(
-                        "UPDATE jobs SET state = ?, updated_at = ? WHERE job_id = ?",
-                        (JobState.RETRY_PENDING.value, now_text, row["job_id"]),
+                    self._requeue_after_failure(
+                        connection, row["job_id"], current, "lease expired"
                     )
                     recovered += 1
         return recovered

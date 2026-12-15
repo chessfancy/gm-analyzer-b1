@@ -9,7 +9,6 @@ from chessgrandmaster.b2.packaging import PackageService
 from chessgrandmaster.b2.registry import Registry
 from chessgrandmaster.b2.storage import LocalObjectStore
 
-from .models import JobState
 from .queue import Coordinator
 
 
@@ -23,11 +22,12 @@ class RefillSummary:
 
 
 def _eligible_count(coordinator: Coordinator, min_priority: int) -> int:
+    # Jobs waiting out a retry backoff cannot be leased now, so they must not
+    # keep the queue from being topped up with work that can.
     return sum(
         1
         for job in coordinator.list_jobs()
-        if job.state in (JobState.PENDING, JobState.RETRY_PENDING)
-        and job.priority >= min_priority
+        if coordinator.is_eligible(job) and job.priority >= min_priority
     )
 
 

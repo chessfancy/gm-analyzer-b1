@@ -131,3 +131,26 @@ def test_refill_can_fill_multiple_jobs_to_high_watermark(tmp_path: Path):
     assert len(eligible) >= 3
     assert summary.eligible_after >= 3
     assert summary.registered_jobs >= 3
+
+
+def test_refill_does_not_count_jobs_waiting_out_a_retry_backoff(tmp_path: Path):
+    registry, coordinator = make_system(tmp_path)
+    seed_tournament(registry, tmp_path, "first", "chess-results")
+    seed_tournament(registry, tmp_path, "second", "chess-results")
+    refill_backfill_queue(
+        registry=registry, coordinator=coordinator, package_root=tmp_path / "packages",
+        low_watermark=1, high_watermark=1, target_plies=1800, priority=500,
+    )
+    lease = coordinator.lease_next("worker", "kaggle")
+    assert lease is not None
+    coordinator.fail_attempt(lease.job_id, "kernel timed out", retry=True)
+    assert coordinator.get_job(lease.job_id).state is JobState.RETRY_PENDING
+
+    summary = refill_backfill_queue(
+        registry=registry, coordinator=coordinator, package_root=tmp_path / "packages",
+        low_watermark=1, high_watermark=1, target_plies=1800, priority=500,
+    )
+
+    assert summary.eligible_before == 0
+    assert summary.registered_jobs == 1
+
