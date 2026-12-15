@@ -49,7 +49,7 @@ case "$PROVIDER" in
       "$PYTHON" scripts/oracle/kaggle_dispatch.py
       --min-priority "$MIN_PRIORITY"
       --poll-seconds 30
-      --timeout-seconds 14400
+      --timeout-seconds 37800
     )
     ;;
   deepnote)

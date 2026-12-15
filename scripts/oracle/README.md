@@ -98,9 +98,17 @@ Useful options:
 
 ```text
 --poll-seconds N
---timeout-seconds N
+--timeout-seconds N   # Kaggle default 37800 (10.5 h, under the 12 h session limit)
+--defer-seconds N     # Kaggle: delay after HTTP 429 / transient 404 (not counted)
 --keep-remote
 ```
+
+Kaggle dispatch replays the job PGN with python-chess before uploading and
+marks an unreplayable job FAILED without dispatching it. On any failure or
+timeout the remote kernel and dataset are deleted. The coordinator retries a
+failed job with exponential backoff (10 min, 30 min, 90 min, ... up to 6 h)
+and quarantines it as FAILED after 5 counted failed attempts; `retry_job`
+puts it back with a fresh attempt budget.
 
 The portable worker entrypoint used by both providers is:
 

@@ -13,6 +13,7 @@ import subprocess
 import time
 
 from chessgrandmaster.coordinator import Coordinator
+from chessgrandmaster.coordinator.legality import InvalidJobPgnError, check_job_bundle_pgn
 
 HOME = Path.home()
 CGM = HOME / "data/cgm"
@@ -23,6 +24,25 @@ IMPORTS = CGM / "imports/kaggle"
 TRANSPORT = CGM / "transports/kaggle"
 REPO = HOME / "projects/gm-analyzer-b1"
 KAGGLE = HOME / ".local/bin/kaggle"
+
+# Kaggle stops CPU sessions at 12 h; leave room to fetch the result.
+DEFAULT_TIMEOUT_SECONDS = 37800
+# A throttled or briefly missing remote call is retried later without
+# counting as a failed attempt for the job.
+DEFAULT_DEFER_SECONDS = 900
+# How long kernel status may keep failing transiently before deferring.
+STATUS_GRACE_SECONDS = 1800
+
+_RATE_LIMITED = re.compile(r"\b429\b|too many requests", re.IGNORECASE)
+_TRANSIENT = re.compile(
+    r"\b(?:404|429|500|502|503|504)\b|too many requests|not found"
+    r"|service unavailable|bad gateway|timed? ?out|connection (?:reset|aborted|error)",
+    re.IGNORECASE,
+)
+
+
+class KaggleDeferred(RuntimeError):
+    """Kaggle throttled or briefly lost the request; retry the job later."""
 
 
 def _run(args, *, timeout: int = 300, check: bool = True):
@@ -49,12 +69,66 @@ def _username() -> str:
     return match.group(1)
 
 
+def _output(proc) -> str:
+    return f"{proc.stdout or ''}\n{proc.stderr or ''}"
+
+
+def _run_remote(args, *, timeout: int, transient: re.Pattern = _RATE_LIMITED):
+    """Run a Kaggle call; raise KaggleDeferred when it failed transiently."""
+
+    try:
+        proc = _run(args, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise KaggleDeferred(f"kaggle call timed out: {' '.join(map(str, args[1:3]))}") from exc
+    if proc.returncode != 0 and transient.search(_output(proc)):
+        raise KaggleDeferred(
+            f"kaggle {' '.join(map(str, args[1:3]))} deferred: {_output(proc).strip()[-500:]}"
+        )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"command failed rc={proc.returncode}: {' '.join(map(str, args))}\n"
+            f"stdout={proc.stdout[-4000:]}\nstderr={proc.stderr[-4000:]}"
+        )
+    return proc
+
+
 def _status(kernel_ref: str) -> str:
-    proc = _run([KAGGLE, "kernels", "status", kernel_ref], timeout=30)
+    proc = _run_remote(
+        [KAGGLE, "kernels", "status", kernel_ref], timeout=30, transient=_TRANSIENT
+    )
     match = re.search(r"KernelWorkerStatus\.([A-Z_]+)", proc.stdout)
     if not match:
         raise RuntimeError(f"could not parse Kaggle status: {proc.stdout!r}")
     return match.group(1)
+
+
+def _wait_for_kernel(kernel_ref: str, *, poll_seconds: int, timeout_seconds: int) -> str:
+    """Poll until the kernel ends; transient status errors only slow polling."""
+
+    deadline = time.monotonic() + timeout_seconds
+    last_ok = time.monotonic()
+    delay = poll_seconds
+    while True:
+        time.sleep(delay)
+        try:
+            status = _status(kernel_ref)
+        except KaggleDeferred as exc:
+            print("STATUS_DEFERRED", str(exc)[:300], flush=True)
+            if time.monotonic() - last_ok >= STATUS_GRACE_SECONDS:
+                raise
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Kaggle kernel {kernel_ref} timed out") from exc
+            delay = min(delay * 2, 600)
+            continue
+        last_ok = time.monotonic()
+        delay = poll_seconds
+        print("STATUS", status, flush=True)
+        # Check the status before the deadline so a kernel that finished in
+        # the last poll interval is still imported.
+        if status in {"COMPLETE", "ERROR", "CANCELLED"}:
+            return status
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Kaggle kernel {kernel_ref} timed out")
 
 
 def _kernel_script(repo_sha: str) -> str:
@@ -111,16 +185,37 @@ def _fail_for_retry(coordinator: Coordinator, job_id: str, reason: str) -> None:
 
 
 def _cleanup_remote(dataset_ref: str, kernel_ref: str) -> None:
-    _run([KAGGLE, "kernels", "delete", "-y", kernel_ref], timeout=60, check=False)
-    _run([KAGGLE, "datasets", "delete", "-y", dataset_ref], timeout=60, check=False)
+    """Delete the kernel (which also stops a running session) and dataset.
+
+    Idempotent and best effort: a missing resource or a failing call must
+    never mask the dispatch outcome.  The CLI has no separate cancel command.
+    """
+
+    for args in (
+        [KAGGLE, "kernels", "delete", "-y", kernel_ref],
+        [KAGGLE, "datasets", "delete", "-y", dataset_ref],
+    ):
+        try:
+            proc = _run(args, timeout=60, check=False)
+        except Exception as exc:  # noqa: BLE001 - cleanup must not raise
+            print("CLEANUP_FAILED", " ".join(map(str, args[1:3])), repr(exc), flush=True)
+            continue
+        if proc.returncode != 0:
+            print(
+                "CLEANUP_SKIPPED",
+                " ".join(map(str, args[1:3])),
+                _output(proc).strip()[-300:],
+                flush=True,
+            )
 
 
 def dispatch_one(
     *,
     poll_seconds: int = 30,
-    timeout_seconds: int = 14400,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     keep_remote: bool = False,
     min_priority: int | None = None,
+    defer_seconds: int = DEFAULT_DEFER_SECONDS,
 ) -> int:
     username = _username()
     repo_sha = _run(["git", "-C", REPO, "rev-parse", "HEAD"], timeout=30).stdout.strip()
@@ -145,11 +240,34 @@ def dispatch_one(
     export_dir = EXPORTS / token
     dataset_dir = TRANSPORT / f"dataset-{token}"
     kernel_dir = TRANSPORT / f"kernel-{token}"
+    output_dir = IMPORTS / token
+    remote_created = False
+    imported = False
 
     try:
         if export_dir.exists():
             shutil.rmtree(export_dir)
         coordinator.export_job(lease.job_id, export_dir)
+
+        try:
+            check_job_bundle_pgn(export_dir)
+        except InvalidJobPgnError as exc:
+            # Never dispatch a job that cannot be replayed; retrying cannot fix it.
+            coordinator.fail_attempt(
+                lease.job_id, f"invalid job PGN: {exc}"[:4000], retry=False
+            )
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "provider": "kaggle",
+                        "job_id": lease.job_id,
+                        "error": f"invalid job PGN: {exc}",
+                    },
+                    sort_keys=True,
+                )
+            )
+            return 1
 
         for path in (dataset_dir, kernel_dir):
             if path.exists():
@@ -170,7 +288,8 @@ def dispatch_one(
             ) + "\n",
             encoding="utf-8",
         )
-        _run(
+        remote_created = True
+        _run_remote(
             [KAGGLE, "datasets", "create", "-p", dataset_dir, "-q", "-r", "zip"],
             timeout=180,
         )
@@ -185,7 +304,7 @@ def dispatch_one(
             if probe.returncode == 0 and "job.json" in probe.stdout:
                 break
             if time.monotonic() >= ready_deadline:
-                raise TimeoutError("Kaggle dataset did not become ready")
+                raise KaggleDeferred("Kaggle dataset did not become ready")
             time.sleep(5)
 
         (kernel_dir / "worker.py").write_text(
@@ -212,17 +331,18 @@ def dispatch_one(
             encoding="utf-8",
         )
 
-        _run([KAGGLE, "kernels", "push", "-p", kernel_dir], timeout=180)
+        _run_remote(
+            [KAGGLE, "kernels", "push", "-p", kernel_dir],
+            timeout=180,
+            transient=_TRANSIENT,
+        )
         coordinator.mark_running(lease.job_id)
 
-        deadline = time.monotonic() + timeout_seconds
-        status = "RUNNING"
-        while status not in {"COMPLETE", "ERROR", "CANCELLED"}:
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Kaggle kernel {kernel_ref} timed out")
-            time.sleep(poll_seconds)
-            status = _status(kernel_ref)
-            print("STATUS", status, flush=True)
+        status = _wait_for_kernel(
+            kernel_ref,
+            poll_seconds=poll_seconds,
+            timeout_seconds=timeout_seconds,
+        )
 
         if status != "COMPLETE":
             logs = _run(
@@ -235,7 +355,6 @@ def dispatch_one(
                 f"{(logs.stdout + logs.stderr)[-2000:]}"
             )
 
-        output_dir = IMPORTS / token
         if output_dir.exists():
             shutil.rmtree(output_dir)
         output_dir.mkdir(parents=True)
@@ -259,15 +378,46 @@ def dispatch_one(
                 f"expected one Kaggle job-result.json, got {candidates}"
             )
         receipt = coordinator.import_result(candidates[0].parent)
+        imported = True
+    except KaggleDeferred as exc:
+        # Throttling (429) or a transient 404 is Kaggle's problem, not the
+        # job's: release the lease without counting an attempt.
+        try:
+            coordinator.fail_attempt(
+                lease.job_id,
+                f"Kaggle deferred: {exc}"[:4000],
+                retry=True,
+                count_attempt=False,
+                delay_seconds=defer_seconds,
+            )
+        except Exception:
+            pass
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "deferred": True,
+                    "provider": "kaggle",
+                    "job_id": lease.job_id,
+                    "error": str(exc)[:500],
+                },
+                sort_keys=True,
+            )
+        )
+        return 0
     except Exception as exc:
         _fail_for_retry(coordinator, lease.job_id, f"Kaggle dispatch: {exc}")
         raise
     finally:
         shutil.rmtree(dataset_dir, ignore_errors=True)
         shutil.rmtree(kernel_dir, ignore_errors=True)
-
-    if not keep_remote:
-        _cleanup_remote(dataset_ref, kernel_ref)
+        # A failed or timed-out kernel would otherwise keep running on Kaggle
+        # and hold a session; delete it (and the dataset) on every exit path.
+        if remote_created and not (imported and keep_remote):
+            _cleanup_remote(dataset_ref, kernel_ref)
+        if imported:
+            # The coordinator archived its own verified copy of the result.
+            shutil.rmtree(output_dir, ignore_errors=True)
 
     print(
         json.dumps(
@@ -289,8 +439,14 @@ def dispatch_one(
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--poll-seconds", type=int, default=30)
-    parser.add_argument("--timeout-seconds", type=int, default=14400)
+    parser.add_argument("--timeout-seconds", type=int, default=DEFAULT_TIMEOUT_SECONDS)
     parser.add_argument("--min-priority", type=int, default=None)
+    parser.add_argument(
+        "--defer-seconds",
+        type=int,
+        default=DEFAULT_DEFER_SECONDS,
+        help="delay before retrying a job after a Kaggle 429 or transient 404",
+    )
     parser.add_argument(
         "--keep-remote",
         action="store_true",
@@ -302,6 +458,7 @@ def main(argv=None) -> int:
         timeout_seconds=args.timeout_seconds,
         keep_remote=args.keep_remote,
         min_priority=args.min_priority,
+        defer_seconds=args.defer_seconds,
     )
 
 
