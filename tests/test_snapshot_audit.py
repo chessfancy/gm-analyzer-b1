@@ -416,3 +416,151 @@ def test_run_pipeline_rejects_incomplete_worker_archives(tmp_path, monkeypatch):
             monkeypatch,
             _valid_execution_report(uci_archive_files=1),
         )
+
+
+
+def _mark_capped(db_path, capped_searches, retries=1):
+    con = sqlite3.connect(db_path)
+    con.execute(
+        """
+        UPDATE move_analysis
+        SET search_retries=?, search_capped=1, capped_searches=?,
+            capped_depth=?
+        """,
+        (retries, capped_searches, int(capped_searches.rsplit(":", 1)[1])),
+    )
+    con.commit()
+    con.close()
+
+
+def test_snapshot_audit_accepts_capped_primary_up_to_reached_depth(tmp_path):
+    db_path, run_id = _fixture(
+        tmp_path,
+        missing_primary={16, 18, 19},
+        final_depth=14,
+        final_mismatch=True,
+    )
+    _mark_capped(db_path, "primary:14")
+
+    audit = snapshot_audit(db_path, run_id, EXPECTED_DEPTHS)
+
+    assert audit["primary_missing"] == 0
+    assert audit["final_mismatches"] == 0
+    assert audit["capped_searches"] == 1
+    assert audit["capped_checkpoints_exempt"] == 3
+    assert audit["final_capped_skipped"] == 1
+
+
+def test_snapshot_audit_still_requires_checkpoints_below_capped_depth(tmp_path):
+    db_path, run_id = _fixture(
+        tmp_path,
+        missing_primary={12, 16, 18, 19},
+        final_depth=14,
+    )
+    _mark_capped(db_path, "primary:14")
+
+    audit = snapshot_audit(db_path, run_id, EXPECTED_DEPTHS)
+
+    assert audit["primary_missing"] == 1
+
+
+def test_snapshot_audit_capped_post_move_is_exempt_only_for_post_move(tmp_path):
+    db_path, run_id = _fixture(tmp_path, missing_post={18, 19})
+    _mark_capped(db_path, "post_move:16")
+
+    audit = snapshot_audit(db_path, run_id, EXPECTED_DEPTHS)
+
+    assert audit["post_move_missing"] == 0
+    assert audit["primary_missing"] == 0
+    assert audit["final_mismatches"] == 0
+    assert audit["final_capped_skipped"] == 0
+
+
+def test_database_audit_counts_capped_and_retried_moves(tmp_path):
+    db_path, run_id = _fixture(tmp_path)
+    _mark_capped(db_path, "primary:14", retries=1)
+
+    audit = production_pipeline.database_audit(db_path, run_id)
+
+    assert audit["completed"] == 1
+    assert audit["failed"] == 0
+    assert audit["search_capped"] == 1
+    assert audit["search_retried"] == 1
+
+
+def test_analyzer_persists_and_resets_search_outcome(tmp_path):
+    from chessgrandmaster.analyzer import TournamentAnalyzer
+
+    db_path, run_id = _fixture(tmp_path)
+    con = sqlite3.connect(db_path)
+    move_id = con.execute("SELECT id FROM moves").fetchone()[0]
+    con.close()
+    analyzer = TournamentAnalyzer(db_path, tmp_path / "stockfish")
+    result = {
+        "ok": True,
+        "move_id": move_id,
+        "played_rank": 0,
+        "lucas_loss": 0.0,
+        "category": "NO_RATING",
+        "nag": 0,
+        "responses": [],
+        "depth_snapshots": [],
+        "search_retries": 2,
+        "capped_searches": ["primary:14", "post_move:15"],
+    }
+
+    assert analyzer._write_results(run_id, [result]) == (1, 0)
+    con = sqlite3.connect(db_path)
+    row = con.execute(
+        "SELECT status, search_retries, search_capped, capped_searches, capped_depth"
+        " FROM move_analysis"
+    ).fetchone()
+    assert row == ("completed", 2, 1, "primary:14,post_move:15", 14)
+    con.close()
+
+    # An illegal move still fails the position, and clears the cap outcome.
+    failed = {"ok": False, "move_id": move_id, "error": "ValueError('Illegal played move')"}
+    assert analyzer._write_results(run_id, [failed]) == (0, 1)
+    con = sqlite3.connect(db_path)
+    row = con.execute(
+        "SELECT status, search_retries, search_capped, capped_searches, capped_depth"
+        " FROM move_analysis"
+    ).fetchone()
+    assert row == ("failed", 0, 0, None, None)
+    con.close()
+    assert production_pipeline.database_audit(db_path, run_id)["failed"] == 1
+
+
+def test_ensure_schema_adds_search_outcome_columns_to_existing_db(tmp_path):
+    db_path = tmp_path / "legacy.sqlite"
+    con = sqlite3.connect(db_path)
+    con.execute(
+        """
+        CREATE TABLE move_analysis (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id INTEGER NOT NULL,
+            move_id INTEGER NOT NULL,
+            status TEXT,
+            played_response_rank INTEGER,
+            lucas_eval_loss REAL,
+            category TEXT,
+            nag INTEGER,
+            started_at TEXT,
+            finished_at TEXT,
+            UNIQUE(run_id, move_id)
+        )
+        """
+    )
+    con.execute("INSERT INTO move_analysis(run_id, move_id, status) VALUES (1, 1, 'completed')")
+    con.commit()
+    con.close()
+
+    ensure_schema(db_path)
+
+    con = sqlite3.connect(db_path)
+    row = con.execute(
+        "SELECT search_retries, search_capped, capped_searches, capped_depth FROM move_analysis"
+    ).fetchone()
+    con.close()
+    assert row == (0, 0, None, None)
+

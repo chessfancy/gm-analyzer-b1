@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Mapping
 
+from chessgrandmaster.engine_worker import DEFAULT_SEARCH_TIME_CAP_SEC
+
 
 @dataclass(frozen=True)
 class ProviderProfile:
@@ -22,6 +24,10 @@ class ProviderProfile:
     depth: int = 19
     role: str = "bulk"
     max_concurrent_jobs: int | None = None
+    # Per-search safety caps against runaway Stockfish searches. None disables
+    # a cap. The node cap is engine-enforced and therefore reproducible.
+    search_time_cap_sec: float | None = DEFAULT_SEARCH_TIME_CAP_SEC
+    search_node_cap: int | None = None
 
     def __post_init__(self) -> None:
         if self.workers <= 0 or self.threads <= 0 or self.hash_mb <= 0:
@@ -30,6 +36,10 @@ class ProviderProfile:
             raise ValueError("depth must be positive")
         if self.max_concurrent_jobs is not None and self.max_concurrent_jobs <= 0:
             raise ValueError("max_concurrent_jobs must be positive")
+        if self.search_time_cap_sec is not None and self.search_time_cap_sec <= 0:
+            raise ValueError("search_time_cap_sec must be positive or None")
+        if self.search_node_cap is not None and self.search_node_cap <= 0:
+            raise ValueError("search_node_cap must be positive or None")
 
     @property
     def hash(self) -> int:
@@ -56,6 +66,8 @@ class ProviderProfile:
             "depth": self.depth,
             "role": self.role,
             "max_concurrent_jobs": self.max_concurrent_jobs,
+            "search_time_cap_sec": self.search_time_cap_sec,
+            "search_node_cap": self.search_node_cap,
         }
 
 

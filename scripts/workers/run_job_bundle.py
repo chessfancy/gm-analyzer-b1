@@ -58,6 +58,8 @@ def execute_job(bundle: Path, result_root: Path, provider: str) -> Path:
                 analysis, "snapshot_depths", (12, 14, 16, 18, 19)
             )
         ),
+        search_time_cap_sec=profile.search_time_cap_sec,
+        search_node_cap=profile.search_node_cap,
     )
 
     database = Path(summary["database"])
@@ -92,6 +94,8 @@ def execute_job(bundle: Path, result_root: Path, provider: str) -> Path:
             "workers": profile.workers,
             "threads": profile.threads,
             "hash_mb": profile.hash_mb,
+            "search_time_cap_sec": profile.search_time_cap_sec,
+            "search_node_cap": profile.search_node_cap,
         },
         "summary": {
             "run_id": summary.get("run_id"),
@@ -99,6 +103,8 @@ def execute_job(bundle: Path, result_root: Path, provider: str) -> Path:
             "moves": summary.get("moves"),
             "mistakes": summary.get("mistakes"),
             "blunders": summary.get("blunders"),
+            "search_retried": summary.get("search_retried"),
+            "search_capped": summary.get("search_capped"),
         },
     }
     (result_root / "job-result.json").write_bytes(canonical_json_bytes(result_json))

@@ -107,6 +107,8 @@ def _worker_loop(
             time_sec=config["time_sec"],
             nodes=config.get("nodes", 0),
             snapshot_depths=config["snapshot_depths"],
+            search_time_cap_sec=config.get("search_time_cap_sec"),
+            search_node_cap=config.get("search_node_cap"),
             execution_id=execution_id,
             worker_id=worker_id,
             engine_session_id=engine_session_id,
@@ -175,6 +177,8 @@ def _worker_loop(
                     "category": result.category,
                     "nag": result.nag,
                     "second_search": result.second_search,
+                    "search_retries": result.search_retries,
+                    "capped_searches": list(result.capped_searches),
 
                     "responses": [
                         asdict(response)
@@ -294,6 +298,8 @@ class ParallelLucasRunner:
         execution_id=None,
         archive_root=None,
         archive_enabled=None,
+        search_time_cap_sec=None,
+        search_node_cap=None,
     ):
         if workers <= 0:
             raise ValueError("workers must be positive")
@@ -323,6 +329,8 @@ class ParallelLucasRunner:
             "time_sec": time_sec,
             "nodes": nodes,
             "snapshot_depths": tuple(snapshot_depths),
+            "search_time_cap_sec": search_time_cap_sec,
+            "search_node_cap": search_node_cap,
         }
 
         start_methods = mp.get_all_start_methods()

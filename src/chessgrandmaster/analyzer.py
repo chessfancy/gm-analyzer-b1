@@ -44,6 +44,8 @@ class TournamentAnalyzer:
         *,
         archive_root=None,
         archive_enabled=None,
+        search_time_cap_sec=None,
+        search_node_cap=None,
     ):
         if depth <= 0:
             raise ValueError("depth must be positive")
@@ -58,6 +60,8 @@ class TournamentAnalyzer:
         self.depth = depth
         self.time_sec = time_sec
         self.nodes = nodes
+        self.search_time_cap_sec = search_time_cap_sec or None
+        self.search_node_cap = search_node_cap or None
         self.batch_size = batch_size
         self.snapshot_depths = tuple(snapshot_depths)
         self.archive_root = (
@@ -130,6 +134,8 @@ class TournamentAnalyzer:
             "time_sec": self.time_sec,
             "depth_only": self.time_sec == 0.0,
             "nodes": self.nodes,
+            "search_time_cap_sec": self.search_time_cap_sec,
+            "search_node_cap": self.search_node_cap,
             "snapshot_depths": list(self.snapshot_depths),
             "scope": scope or {},
         }
@@ -295,6 +301,39 @@ class TournamentAnalyzer:
         completed = 0
         failed = 0
 
+        # Databases created before the search safety caps have no outcome
+        # columns; they are added by production_pipeline.ensure_schema.
+        has_search_outcome = {
+            "search_retries",
+            "search_capped",
+            "capped_searches",
+            "capped_depth",
+        } <= {
+            row[1]
+            for row in con.execute("PRAGMA table_info(move_analysis)")
+        }
+
+        def write_search_outcome(analysis_id, result):
+            if not has_search_outcome:
+                return
+            capped = list(result.get("capped_searches") or ())
+            depths = [int(item.rsplit(":", 1)[1]) for item in capped]
+            con.execute("""
+                UPDATE move_analysis
+                SET
+                    search_retries=?,
+                    search_capped=?,
+                    capped_searches=?,
+                    capped_depth=?
+                WHERE id=?
+            """, (
+                int(result.get("search_retries") or 0),
+                1 if capped else 0,
+                ",".join(capped) or None,
+                min(depths) if depths else None,
+                analysis_id,
+            ))
+
         for r in results:
             execution_id = r.get("execution_id")
             worker_id = r.get("worker_id")
@@ -345,6 +384,7 @@ class TournamentAnalyzer:
                         engine_session_id,
                         analysis_id,
                     ))
+                    write_search_outcome(analysis_id, {})
                 else:
                     con.execute("""
                         INSERT INTO move_analysis(
@@ -430,6 +470,8 @@ class TournamentAnalyzer:
                     engine_session_id,
                 ))
                 analysis_id = cur.lastrowid
+
+            write_search_outcome(analysis_id, r)
 
             def value(item, key):
                 return item[key] if key in item else r.get(key)
@@ -612,6 +654,8 @@ class TournamentAnalyzer:
             time_sec=self.time_sec,
             nodes=self.nodes,
             snapshot_depths=self.snapshot_depths,
+            search_time_cap_sec=self.search_time_cap_sec,
+            search_node_cap=self.search_node_cap,
             run_id=run_id,
             execution_id=execution_id,
             archive_root=self.archive_root,

@@ -5,6 +5,7 @@ from .platform_policy import (
     PLATFORM_PROFILES,
     resolve_platform_policy,
 )
+from .engine_worker import DEFAULT_SEARCH_TIME_CAP_SEC
 from .production_pipeline import run_pipeline
 
 
@@ -19,6 +20,22 @@ def positive_int(value):
     if parsed <= 0:
         raise argparse.ArgumentTypeError(
             "must be a positive integer"
+        )
+
+    return parsed
+
+
+def non_negative_float(value):
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(
+            "must be a non-negative number"
+        ) from exc
+
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(
+            "must be a non-negative number"
         )
 
     return parsed
@@ -69,6 +86,24 @@ def build_parser():
     )
 
     parser.add_argument(
+        "--search-time-cap-sec",
+        type=non_negative_float,
+        default=DEFAULT_SEARCH_TIME_CAP_SEC,
+        help=(
+            "Safety cap in seconds for one search; a capped search is "
+            "retried once on a cleared hash, then flagged (0 disables; "
+            f"default: {DEFAULT_SEARCH_TIME_CAP_SEC:g})"
+        ),
+    )
+
+    parser.add_argument(
+        "--search-node-cap",
+        type=positive_int,
+        default=None,
+        help="Optional engine-enforced node cap for one search",
+    )
+
+    parser.add_argument(
         "pgn",
         type=Path,
         help="Input PGN file",
@@ -93,6 +128,8 @@ def main(argv=None):
         threads=policy["threads"],
         hash_mb=policy["hash_mb"],
         depth=args.depth,
+        search_time_cap_sec=args.search_time_cap_sec or None,
+        search_node_cap=args.search_node_cap,
     )
 
     return 0

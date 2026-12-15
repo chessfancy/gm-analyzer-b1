@@ -1,10 +1,18 @@
 
 from dataclasses import dataclass
+import threading
+
 import chess
 import chess.engine
 
 from . import lucas_eval
 from .uci_telemetry import info_to_json
+
+
+# Default wall-clock safety cap for one search in production runs. Normal
+# depth-19 searches finish in well under a minute; a search that hits the cap
+# is stopped, retried once on a cleared hash, and flagged if still capped.
+DEFAULT_SEARCH_TIME_CAP_SEC = 60.0
 
 
 @dataclass
@@ -64,6 +72,21 @@ class AnalysisResult:
     nag: int
     second_search: bool
     depth_snapshots: list
+    # Searches stopped by the per-search safety cap are retried once on a
+    # cleared hash. A search that is still capped keeps its partial result
+    # and is listed here as "<source_search>:<reached depth>".
+    search_retries: int = 0
+    capped_searches: tuple = ()
+
+    @property
+    def search_capped(self):
+        return bool(self.capped_searches)
+
+    @property
+    def capped_depth(self):
+        if not self.capped_searches:
+            return None
+        return min(int(item.rsplit(":", 1)[1]) for item in self.capped_searches)
 
 
 def _sort_key(r):
@@ -100,6 +123,8 @@ class LucasEngineWorker:
         worker_id=None,
         engine_session_id=None,
         archive=None,
+        search_time_cap_sec=None,
+        search_node_cap=None,
     ):
         self.engine_path = str(engine_path)
 
@@ -115,6 +140,11 @@ class LucasEngineWorker:
         self.worker_id = worker_id
         self.engine_session_id = engine_session_id
         self.archive = archive
+        # Safety caps against runaway searches. They are not search limits:
+        # a search that hits one is stopped, retried once on a cleared hash,
+        # and flagged if it is still capped.
+        self.search_time_cap_sec = search_time_cap_sec or None
+        self.search_node_cap = search_node_cap or None
 
         # Persistent Stockfish process.
         self.engine = chess.engine.SimpleEngine.popen_uci(
@@ -153,8 +183,15 @@ class LucasEngineWorker:
         if self.time_sec:
             kwargs["time"] = self.time_sec
 
-        if self.nodes:
-            kwargs["nodes"] = self.nodes
+        nodes = self.nodes
+        node_cap = getattr(self, "search_node_cap", None)
+        if node_cap:
+            # Stockfish enforces "go nodes" exactly, which keeps a node cap
+            # reproducible across machines (a wall-clock cap is not).
+            nodes = min(nodes, node_cap) if nodes else node_cap
+
+        if nodes:
+            kwargs["nodes"] = nodes
 
         return chess.engine.Limit(**kwargs)
 
@@ -272,6 +309,7 @@ class LucasEngineWorker:
         search_depth=None,
         game_token=None,
         telemetry_context=None,
+        search_state=None,
     ):
         latest_infos = {}
         snapshots = []
@@ -280,6 +318,10 @@ class LucasEngineWorker:
         archive = getattr(self, "archive", None)
         context = dict(telemetry_context or {})
         context["source_search"] = source_search
+
+        time_cap = getattr(self, "search_time_cap_sec", None)
+        watchdog_fired = threading.Event()
+        watchdog = None
 
         if archive is not None:
             archive.write("search_start", context)
@@ -292,6 +334,18 @@ class LucasEngineWorker:
                 info=chess.engine.INFO_ALL,
                 game=game_token,
             ) as analysis:
+                if time_cap:
+                    # The go command stays "go depth N": the watchdog only
+                    # stops a search that runs away, so normal searches and
+                    # their depth snapshots are unchanged.
+                    def stop_search():
+                        watchdog_fired.set()
+                        analysis.stop()
+
+                    watchdog = threading.Timer(time_cap, stop_search)
+                    watchdog.daemon = True
+                    watchdog.start()
+
                 for info in analysis:
                     if archive is not None:
                         archive.write_info(context, info)
@@ -324,11 +378,32 @@ class LucasEngineWorker:
                             ))
                             captured_depths.add(checkpoint)
         finally:
+            if watchdog is not None:
+                watchdog.cancel()
             if archive is not None:
                 archive.write("search_end", context)
 
-        final_checkpoint = active_depths[-1] if active_depths else None
         final_info = latest_infos.get(1)
+        reached_depth = (final_info or {}).get("depth", 0) or 0
+        target_depth = self.depth if search_depth is None else search_depth
+        node_capped = bool(getattr(self, "search_node_cap", None)) and bool(
+            target_depth
+        )
+        if target_depth:
+            # A cap only matters when it cut the search short of its depth;
+            # a watchdog that fires as the last iteration ends is harmless.
+            capped = (
+                (watchdog_fired.is_set() or node_capped)
+                and reached_depth < target_depth
+            )
+        else:
+            capped = watchdog_fired.is_set()
+
+        if search_state is not None:
+            search_state["capped"] = capped
+            search_state["reached_depth"] = reached_depth
+
+        final_checkpoint = active_depths[-1] if active_depths else None
         if (
             final_checkpoint is not None
             and final_info is not None
@@ -362,6 +437,84 @@ class LucasEngineWorker:
         return responses, snapshots
 
 
+    def _effective_game_token(self, game_token):
+        # After a capped search was retried on a cleared hash, later plies of
+        # the same game keep using the retry token so that the engine is not
+        # sent a second ucinewgame and normal hash reuse continues.
+        alias = getattr(self, "_game_token_alias", None)
+        if alias is not None and alias[0] == game_token:
+            return alias[1]
+        return game_token
+
+
+    def _guarded_search(
+        self,
+        board,
+        pov_color,
+        source_search,
+        *,
+        game_token,
+        caller_game_token,
+        outcome,
+        forced_first_move=None,
+        search_depth=None,
+        telemetry_context=None,
+    ):
+        """Run one search; retry it once on a cleared hash if it was capped.
+
+        Returns (responses, snapshots, game_token), where game_token is the
+        token the next search of this game must use.
+        """
+
+        state = {}
+        responses, snapshots = self._stream_search(
+            board,
+            pov_color,
+            source_search,
+            forced_first_move=forced_first_move,
+            search_depth=search_depth,
+            game_token=game_token,
+            telemetry_context=telemetry_context,
+            search_state=state,
+        )
+        if not state.get("capped"):
+            return responses, snapshots, game_token
+
+        archive = getattr(self, "archive", None)
+        context = dict(telemetry_context or {})
+        context["source_search"] = source_search
+        if archive is not None:
+            archive.write("search_capped_retry", context)
+
+        # A new game token makes python-chess send ucinewgame, which clears
+        # the transposition table that caused the runaway search.
+        outcome["retries"] += 1
+        retry_serial = getattr(self, "_retry_serial", 0) + 1
+        self._retry_serial = retry_serial
+        game_token = f"{caller_game_token}:retry:{retry_serial}"
+        self._game_token_alias = (caller_game_token, game_token)
+
+        state = {}
+        responses, snapshots = self._stream_search(
+            board,
+            pov_color,
+            source_search,
+            forced_first_move=forced_first_move,
+            search_depth=search_depth,
+            game_token=game_token,
+            telemetry_context=telemetry_context,
+            search_state=state,
+        )
+        if state.get("capped"):
+            if archive is not None:
+                archive.write("search_capped", context)
+            outcome["capped"].append(
+                f"{source_search}:{int(state.get('reached_depth') or 0)}"
+            )
+
+        return responses, snapshots, game_token
+
+
     def analyze_move(
         self,
         fen_before,
@@ -376,6 +529,10 @@ class LucasEngineWorker:
             if game_token is None:
                 game_token = object()
                 self._implicit_game_token = game_token
+
+        caller_game_token = game_token
+        game_token = self._effective_game_token(game_token)
+        outcome = {"retries": 0, "capped": []}
 
         board = chess.Board(fen_before)
 
@@ -393,11 +550,13 @@ class LucasEngineWorker:
         # SEARCH #1
         # -------------------------------------------
 
-        responses, depth_snapshots = self._stream_search(
+        responses, depth_snapshots, game_token = self._guarded_search(
             board,
             pov_color,
             "primary",
             game_token=game_token,
+            caller_game_token=caller_game_token,
+            outcome=outcome,
             telemetry_context=telemetry_context,
         )
 
@@ -464,13 +623,19 @@ class LucasEngineWorker:
                 ):
                     second_depth = responses[0].depth - 1
 
-                post_move_responses, post_move_snapshots = self._stream_search(
+                (
+                    post_move_responses,
+                    post_move_snapshots,
+                    game_token,
+                ) = self._guarded_search(
                     board_after,
                     pov_color,
                     "post_move",
                     forced_first_move=played_move,
                     search_depth=second_depth,
                     game_token=game_token,
+                    caller_game_token=caller_game_token,
+                    outcome=outcome,
                     telemetry_context=telemetry_context,
                 )
 
@@ -556,4 +721,6 @@ class LucasEngineWorker:
             nag=nag,
             second_search=second_search,
             depth_snapshots=depth_snapshots,
+            search_retries=outcome["retries"],
+            capped_searches=tuple(outcome["capped"]),
         )

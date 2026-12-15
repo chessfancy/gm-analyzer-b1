@@ -13,6 +13,7 @@ import chess
 import chess.pgn
 
 from .analyzer import TournamentAnalyzer
+from .engine_worker import DEFAULT_SEARCH_TIME_CAP_SEC
 from .resource_telemetry import resource_summary
 from .pgn_export import LucasPGNExporter
 from .engine_manifest import (
@@ -228,6 +229,11 @@ def ensure_schema(db_path):
         worker_id INTEGER,
         engine_session_id TEXT,
 
+        search_retries INTEGER NOT NULL DEFAULT 0,
+        search_capped INTEGER NOT NULL DEFAULT 0,
+        capped_searches TEXT,
+        capped_depth INTEGER,
+
         UNIQUE(
             run_id,
             move_id
@@ -374,6 +380,12 @@ def ensure_schema(db_path):
         "execution_id": "TEXT",
         "worker_id": "INTEGER",
         "engine_session_id": "TEXT",
+        # Search safety cap outcome: retries on a cleared hash, and the
+        # searches ("<source_search>:<reached depth>") still capped after it.
+        "search_retries": "INTEGER NOT NULL DEFAULT 0",
+        "search_capped": "INTEGER NOT NULL DEFAULT 0",
+        "capped_searches": "TEXT",
+        "capped_depth": "INTEGER",
     })
     _ensure_columns(con, "engine_responses", {
         "hashfull": "INTEGER",
@@ -1327,6 +1339,25 @@ def database_audit(
     )).fetchone()[0]
 
 
+    search_capped = 0
+    search_retried = 0
+    if {"search_capped", "search_retries"} <= _table_columns(
+        con, "move_analysis"
+    ):
+        search_capped, search_retried = con.execute("""
+            SELECT
+                COALESCE(SUM(search_capped != 0), 0),
+                COALESCE(SUM(search_retries > 0), 0)
+
+            FROM move_analysis
+
+            WHERE run_id=?
+              AND status='completed'
+        """, (
+            run_id,
+        )).fetchone()
+
+
     con.close()
 
 
@@ -1337,6 +1368,10 @@ def database_audit(
         "second_searches": second,
         "categories": categories,
         "bad_nags": bad_nags,
+        # Completed moves whose search hit the safety cap: retried on a
+        # cleared hash, and still capped (partial result kept) after it.
+        "search_retried": search_retried,
+        "search_capped": search_capped,
     }
 
 
@@ -1351,6 +1386,11 @@ def snapshot_audit(
     analysis.  A post-move search is required only for analyses that have a
     final ``post_move`` response.  The final primary response is compared with
     the snapshot at its final checkpoint on score and first PV move.
+
+    A search that was still stopped by the safety cap after its retry
+    (move_analysis.capped_searches) only needs the checkpoints up to the depth
+    it reached, and its partial final response is not compared with a
+    snapshot.  These exemptions are counted separately.
     """
 
     expected = tuple(dict.fromkeys(expected_depths))
@@ -1386,6 +1426,23 @@ def snapshot_audit(
             (run_id,),
         ).fetchall()
 
+        capped_depths = {}
+        if "capped_searches" in _table_columns(con, "move_analysis"):
+            for analysis_id, capped_searches in con.execute(
+                """
+                SELECT id, capped_searches
+                FROM move_analysis
+                WHERE run_id=?
+                  AND status='completed'
+                  AND capped_searches IS NOT NULL
+                  AND capped_searches != ''
+                """,
+                (run_id,),
+            ).fetchall():
+                for item in capped_searches.split(","):
+                    source_search, _, reached = item.rpartition(":")
+                    capped_depths[(analysis_id, source_search)] = int(reached)
+
         snapshots = {}
         for (
             analysis_id,
@@ -1406,10 +1463,21 @@ def snapshot_audit(
                 "pv_uci": pv_uci,
             }
 
+        capped_exempt = 0
+
+        def required_depths(analysis_id, source_search):
+            nonlocal capped_exempt
+            reached = capped_depths.get((analysis_id, source_search))
+            if reached is None:
+                return expected
+            required = tuple(depth for depth in expected if depth <= reached)
+            capped_exempt += len(expected) - len(required)
+            return required
+
         primary_missing = sum(
             depth not in snapshots.get((analysis_id, "primary"), {})
             for analysis_id in completed_ids
-            for depth in expected
+            for depth in required_depths(analysis_id, "primary")
         )
 
         post_move_rows = con.execute(
@@ -1449,7 +1517,7 @@ def snapshot_audit(
         post_move_missing = sum(
             depth not in snapshots.get((analysis_id, "post_move"), {})
             for analysis_id in post_move_ids
-            for depth in expected
+            for depth in required_depths(analysis_id, "post_move")
         )
 
         final_rows = con.execute(
@@ -1482,11 +1550,18 @@ def snapshot_audit(
     final_mismatches = 0
     final_snapshot_missing = 0
     final_response_missing = 0
+    final_capped_skipped = 0
 
     for analysis_id, final_depth, final_cp, final_mate, final_uci, final_pv in final_rows:
         if final_depth is None:
             final_response_missing += 1
             final_mismatches += 1
+            continue
+
+        if (analysis_id, "primary") in capped_depths:
+            # A capped search ends inside an unfinished iteration, so its
+            # final response need not match the first-crossing snapshot.
+            final_capped_skipped += 1
             continue
 
         if final_depth not in expected:
@@ -1530,6 +1605,9 @@ def snapshot_audit(
         "final_response_missing": final_response_missing,
         "final_snapshot_missing": final_snapshot_missing,
         "final_mismatches": final_mismatches,
+        "capped_searches": len(capped_depths),
+        "capped_checkpoints_exempt": capped_exempt,
+        "final_capped_skipped": final_capped_skipped,
     }
 
     print()
@@ -1537,6 +1615,11 @@ def snapshot_audit(
     print("primary snapshot missing=", audit["primary_missing"])
     print("post_move snapshot missing=", audit["post_move_missing"])
     print("final snapshot mismatches=", audit["final_mismatches"])
+    print(
+        "capped searches (exempt checkpoints)=",
+        audit["capped_searches"],
+        audit["capped_checkpoints_exempt"],
+    )
 
     return audit
 
@@ -1676,9 +1759,17 @@ def run_pipeline(
     time_sec=0.0,
     snapshot_depths=(12, 14, 16, 18, 19),
     platform_profile=None,
+    search_time_cap_sec=DEFAULT_SEARCH_TIME_CAP_SEC,
+    search_node_cap=None,
 ):
     if depth <= 0:
         raise ValueError("depth must be positive")
+
+    if search_time_cap_sec is not None and search_time_cap_sec <= 0:
+        raise ValueError("search_time_cap_sec must be positive or None")
+
+    if search_node_cap is not None and search_node_cap <= 0:
+        raise ValueError("search_node_cap must be positive or None")
 
     policy = resolve_platform_policy(
         platform_profile,
@@ -1821,6 +1912,8 @@ def run_pipeline(
         batch_size=100,
         archive_root=root,
         archive_enabled=True,
+        search_time_cap_sec=search_time_cap_sec,
+        search_node_cap=search_node_cap,
     )
 
 
@@ -1851,6 +1944,14 @@ def run_pipeline(
 
         "snapshot_depths":
             list(snapshot_depths),
+
+        # Safety caps against runaway searches (watchdog stop + one retry
+        # on a cleared hash); part of the run identity and metadata.
+        "search_time_cap_sec":
+            search_time_cap_sec,
+
+        "search_node_cap":
+            search_node_cap,
 
         "scheduler":
             "game_affinity_lpt",
@@ -2110,6 +2211,14 @@ def run_pipeline(
         audit["bad_nags"]
     )
     print(
+        "Search retried  :",
+        audit.get("search_retried", 0)
+    )
+    print(
+        "Search capped   :",
+        audit.get("search_capped", 0)
+    )
+    print(
         "Categories      :",
         audit["categories"]
     )
@@ -2316,6 +2425,12 @@ def run_pipeline(
 
         "categories":
             audit["categories"],
+
+        "search_retried":
+            audit.get("search_retried", 0),
+
+        "search_capped":
+            audit.get("search_capped", 0),
 
         "snapshot_audit":
             snapshot_audit_result,
