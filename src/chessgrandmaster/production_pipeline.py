@@ -581,7 +581,11 @@ def import_pgn(
             source_file_id,
         )).fetchone()[0]
 
+        empty_games = _empty_game_indexes(con, source_file_id)
+
         con.close()
+
+        _warn_empty_games(empty_games)
 
         return {
             "existing": True,
@@ -589,6 +593,7 @@ def import_pgn(
             "games": existing[1],
             "moves": moves,
             "sha256": source_sha,
+            "skipped_empty_games": len(empty_games),
         }
 
 
@@ -615,6 +620,7 @@ def import_pgn(
 
         game_count = 0
         move_count = 0
+        empty_games = []
 
 
         with open(
@@ -631,6 +637,12 @@ def import_pgn(
                     break
 
                 game_count += 1
+
+
+                if not game.errors and not any(
+                    True for _ in game.mainline_moves()
+                ):
+                    empty_games.append(game_count)
 
 
                 if game.errors:
@@ -819,13 +831,46 @@ def import_pgn(
     con.close()
 
 
+    _warn_empty_games(empty_games)
+
     return {
         "existing": False,
         "source_file_id": source_file_id,
         "games": game_count,
         "moves": move_count,
         "sha256": source_sha,
+        "skipped_empty_games": len(empty_games),
     }
+
+
+def _empty_game_indexes(con, source_file_id):
+    """1-based indexes of stored games that have no moves."""
+
+    return [
+        row[0]
+        for row in con.execute("""
+            SELECT g.source_game_index
+
+            FROM games g
+
+            WHERE g.source_file_id=?
+              AND NOT EXISTS (
+                  SELECT 1 FROM moves m WHERE m.game_id=g.id
+              )
+
+            ORDER BY g.source_game_index
+        """, (source_file_id,))
+    ]
+
+
+def _warn_empty_games(empty_games):
+    if empty_games:
+        print(
+            "WARNING: "
+            f"{len(empty_games)} game(s) without moves skipped: "
+            + ", ".join(f"game {index}" for index in empty_games),
+            flush=True,
+        )
 
 
 # ============================================================
@@ -1881,6 +1926,7 @@ def run_pipeline(
     print("Existing :", imported["existing"])
     print("Games    :", imported["games"])
     print("Moves    :", imported["moves"])
+    print("Empty    :", imported.get("skipped_empty_games", 0), "(games without moves, skipped)")
 
 
     if imported["games"] <= 0:
@@ -2422,6 +2468,9 @@ def run_pipeline(
 
         "moves":
             imported["moves"],
+
+        "skipped_empty_games":
+            imported.get("skipped_empty_games", 0),
 
         "categories":
             audit["categories"],

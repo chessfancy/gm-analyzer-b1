@@ -3,12 +3,19 @@
 A job whose PGN cannot be parsed or replayed would only fail later on a worker
 (or, worse, keep being retried).  Replaying a shard costs a few milliseconds,
 so dispatchers run this before uploading a job anywhere.
+
+A game without moves (headers only, typically an unplayed or placeholder
+pairing) carries nothing to analyze.  It is skipped with a warning instead of
+failing the job; the analysis pipeline stores it without moves and analyzes
+the other games.  A job whose games are all empty has nothing to analyze and
+is still rejected.
 """
 
 from __future__ import annotations
 
 import io
 import json
+import sys
 from pathlib import Path
 
 import chess
@@ -28,13 +35,14 @@ def check_pgn_text(
     """Replay every game and return its counts, or raise InvalidJobPgnError.
 
     Rejects parser errors, non-standard variants, invalid start positions,
-    null or illegal moves, games without moves, and game/ply totals that do
-    not match the job manifest.
+    null or illegal moves, and game/ply totals that do not match the job
+    manifest (the game total counts empty games too).
     """
 
     stream = io.StringIO(text)
     games = 0
     plies = 0
+    skipped_empty: list[int] = []
     while True:
         game = chess.pgn.read_game(stream)
         if game is None:
@@ -60,16 +68,33 @@ def check_pgn_text(
                 )
             board.push(move)
         if game_plies == 0:
-            raise InvalidJobPgnError(f"{where}: game has no moves")
+            skipped_empty.append(games)
+            print(
+                f"WARNING: {where} has no moves; skipped "
+                f"({game.headers.get('White', '?')} - {game.headers.get('Black', '?')}, "
+                f"result {game.headers.get('Result', '?')})",
+                file=sys.stderr,
+                flush=True,
+            )
+            continue
         plies += game_plies
 
     if games == 0:
         raise InvalidJobPgnError("PGN contains no games")
+    if len(skipped_empty) == games:
+        raise InvalidJobPgnError(
+            f"PGN contains no analyzable games: all {games} game(s) have no moves"
+        )
     if expected_games is not None and games != int(expected_games):
         raise InvalidJobPgnError(f"PGN has {games} games, job expects {expected_games}")
     if expected_plies is not None and plies != int(expected_plies):
         raise InvalidJobPgnError(f"PGN has {plies} plies, job expects {expected_plies}")
-    return {"games": games, "plies": plies}
+    return {
+        "games": games,
+        "plies": plies,
+        "skipped_empty_games": len(skipped_empty),
+        "analyzed_games": games - len(skipped_empty),
+    }
 
 
 def check_job_bundle_pgn(bundle: str | Path, job_json: dict | None = None) -> dict[str, int]:

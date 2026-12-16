@@ -250,7 +250,7 @@ def dispatch_one(
         coordinator.export_job(lease.job_id, export_dir)
 
         try:
-            check_job_bundle_pgn(export_dir)
+            legality = check_job_bundle_pgn(export_dir)
         except InvalidJobPgnError as exc:
             # Never dispatch a job that cannot be replayed; retrying cannot fix it.
             coordinator.fail_attempt(
@@ -268,6 +268,20 @@ def dispatch_one(
                 )
             )
             return 1
+        if legality.get("skipped_empty_games"):
+            print(
+                json.dumps(
+                    {
+                        "warning": "skipped games without moves",
+                        "provider": "kaggle",
+                        "job_id": lease.job_id,
+                        "skipped_empty_games": legality["skipped_empty_games"],
+                        "analyzed_games": legality["analyzed_games"],
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
 
         for path in (dataset_dir, kernel_dir):
             if path.exists():

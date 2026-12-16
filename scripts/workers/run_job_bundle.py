@@ -105,6 +105,8 @@ def execute_job(bundle: Path, result_root: Path, provider: str) -> Path:
             "blunders": summary.get("blunders"),
             "search_retried": summary.get("search_retried"),
             "search_capped": summary.get("search_capped"),
+            # Games without moves are stored but have nothing to analyze.
+            "skipped_empty_games": summary.get("skipped_empty_games", 0),
         },
     }
     (result_root / "job-result.json").write_bytes(canonical_json_bytes(result_json))
