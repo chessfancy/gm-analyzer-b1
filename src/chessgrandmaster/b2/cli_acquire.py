@@ -12,6 +12,7 @@ from typing import Sequence
 from .acquisition import AcquisitionResult, AcquisitionService
 from .registry import Registry
 from .sources.base import SourceAdapter
+from .sources.chessbase_live import ChessBaseLiveAdapter
 from .sources.chesscom_broadcast import ChessComBroadcastAdapter
 from .sources.chess_results import ChessResultsAdapter
 from .sources.lichess_broadcast import LichessBroadcastAdapter
@@ -30,6 +31,7 @@ def build_adapters() -> dict[str, SourceAdapter]:
     """Construct the adapter registry used by the CLI boundary."""
     return {
         "chess-results": ChessResultsAdapter(),
+        "chessbase-live": ChessBaseLiveAdapter(),
         "lichess-broadcast": LichessBroadcastAdapter(),
         "chesscom-broadcast": ChessComBroadcastAdapter(),
         "twic": TwicAdapter(),
@@ -50,8 +52,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SOURCE",
         help=(
             "Provider reference or supported URL: Chess-Results tnrNNNN, "
-            "Lichess/Chess.com OTB broadcast feed or game, or TWIC issue 1660+. "
-            "Adapters: chess-results, lichess-broadcast, chesscom-broadcast, twic."
+            "Lichess/Chess.com/ChessBase Live OTB broadcast feed or game, or TWIC issue 1660+. "
+            "Adapters: chess-results, chessbase-live, lichess-broadcast, chesscom-broadcast, twic."
         ),
     )
     parser.add_argument(
