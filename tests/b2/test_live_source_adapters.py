@@ -717,6 +717,7 @@ def test_adapter_registry_is_additive_and_help_names_all_providers():
 
     assert set(adapters) == {
         "chess-results",
+        "chessbase-live",
         "lichess-broadcast",
         "chesscom-broadcast",
         "twic",
